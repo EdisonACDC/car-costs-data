@@ -53,7 +53,8 @@ jobs:
         run: sudo apt-get update -q && sudo apt-get install -y -q osmium-tool
       - name: Geofabrik extract
         run: |
-          curl -fsSL --retry 6 --retry-delay 60 --retry-all-errors -A "$USER_AGENT" \
+          # Geofabrik sometimes refuses a runner for a while: up to about half an hour of tries
+          curl -fsSL --retry 15 --retry-delay 120 --retry-all-errors -A "$USER_AGENT" \
             -o country.osm.pbf "https://download.geofabrik.de/europe/${{ matrix.country }}-latest.osm.pbf"
           ls -lh country.osm.pbf
       - name: Charging and petrol stations
@@ -110,8 +111,16 @@ jobs:
           else
             gh release edit data --notes-file notes.md
           fi
-          ls site/*.geojson.gz | xargs -n 50 gh release upload data --clobber
-          gh release upload data site/index.json --clobber  # last: the squares are there
+          # one file at a time, slowly: many uploads at once hit GitHub's secondary rate limit
+          upload() {
+            for try in 1 2 3 4 5 6; do
+              if gh release upload data "$1" --clobber; then sleep 1; return 0; fi
+              echo "upload of $1 failed (try $try), waiting"; sleep $((try * 60))
+            done
+            return 1
+          }
+          for file in site/*.geojson.gz; do upload "$file"; done
+          upload site/index.json  # last: the squares are there
           while read -r name; do
             if [ -n "$name" ]; then gh release delete-asset data "$name" -y || true; fi
           done < site/remove.txt
