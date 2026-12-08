@@ -1,0 +1,117 @@
+name: Map data
+
+# The charging and petrol stations of Europe for the map of Car Costs
+# (https://github.com/EdisonACDC/car-costs), as squares of 2° the integration downloads instead of
+# asking Overpass at every opening. From the country extracts of Geofabrik
+# (download.geofabrik.de), filtered with osmium, one job per country; then Open Charge Map (secret
+# OCM_API_KEY, only the points under CC BY 4.0) and one job that puts it together and publishes it
+# as the assets of the release "data" of this repository, with index.json.
+# Once a week, or by hand from the Actions tab or with: gh workflow run data.yml
+#
+# © OpenStreetMap contributors, ODbL 1.0 · Open Charge Map contributors, CC BY 4.0
+
+on:
+  schedule:
+    - cron: "17 2 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: data
+  cancel-in-progress: false
+
+env:
+  USER_AGENT: "car-costs-data/2 (+https://github.com/EdisonACDC/car-costs-data)"
+
+jobs:
+  countries:
+    name: Countries
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      list: ${{ steps.list.outputs.list }}
+    steps:
+      - uses: actions/checkout@v7
+      - id: list
+        run: echo "list=$(python3 tools/osm_export.py countries)" >> "$GITHUB_OUTPUT"
+
+  country:
+    name: ${{ matrix.country }}
+    needs: countries
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix:
+        country: ${{ fromJSON(needs.countries.outputs.list) }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: osmium
+        run: sudo apt-get update -q && sudo apt-get install -y -q osmium-tool
+      - name: Geofabrik extract
+        run: |
+          curl -fsSL --retry 6 --retry-delay 60 --retry-all-errors -A "$USER_AGENT" \
+            -o country.osm.pbf "https://download.geofabrik.de/europe/${{ matrix.country }}-latest.osm.pbf"
+          ls -lh country.osm.pbf
+      - name: Charging and petrol stations
+        run: |
+          osmium tags-filter country.osm.pbf nwr/amenity=charging_station,fuel -o stations.osm.pbf
+          rm country.osm.pbf
+          osmium export stations.osm.pbf -f geojsonseq -x print_record_separator=false \
+            --geometry-types=point,linestring,polygon -a type,id -o stations.geojsonseq
+          python3 tools/osm_export.py country --id "${{ matrix.country }}" --input stations.geojsonseq --out parts
+      - uses: actions/upload-artifact@v7
+        with:
+          name: part-${{ matrix.country }}
+          path: parts/${{ matrix.country }}.json.gz
+          retention-days: 3
+
+  publish:
+    name: Publish
+    needs: country
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: part-*
+          merge-multiple: true
+          path: parts
+      - name: Open Charge Map
+        env:
+          OCM_API_KEY: ${{ secrets.OCM_API_KEY }}  # never printed; empty: left out
+        run: python3 tools/osm_export.py ocm --out parts
+      - name: Last time's index
+        run: gh release download data -p index.json -D old || echo "first time"
+      - name: Squares and index
+        run: python3 tools/osm_export.py publish --parts parts --old old/index.json --out site
+      - name: Release "data"
+        run: |
+          cat > notes.md <<'NOTES'
+          Data for the map of [Car Costs](https://github.com/EdisonACDC/car-costs): charging stations
+          and petrol stations of Europe in squares of 2° (`<square>.geojson.gz`) with `index.json`.
+          Made each week by `.github/workflows/data.yml`.
+
+          - © OpenStreetMap contributors, from the extracts of Geofabrik. Open Database License
+            (ODbL) 1.0: https://opendatacommons.org/licenses/odbl/1-0/ · https://www.openstreetmap.org/copyright
+          - Open Charge Map (`ocm` in the squares): © Open Charge Map contributors and their data
+            providers, only the points under CC BY 4.0: https://creativecommons.org/licenses/by/4.0/ · https://openchargemap.org
+          NOTES
+          if ! gh release view data > /dev/null 2>&1; then
+            gh release create data --target "$GITHUB_SHA" --title "Map data" --notes-file notes.md
+          else
+            gh release edit data --notes-file notes.md
+          fi
+          ls site/*.geojson.gz | xargs -n 50 gh release upload data --clobber
+          gh release upload data site/index.json --clobber  # last: the squares are there
+          while read -r name; do
+            if [ -n "$name" ]; then gh release delete-asset data "$name" -y || true; fi
+          done < site/remove.txt
